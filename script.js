@@ -8,6 +8,81 @@ let phase='idle', stream, ctx, source, capture, analyser, mute, raf, chunks=[], 
 let original=null, processed=null, originalBlob=null, processedBlob=null, originalURL, processedURL;
 let recordingRate=48000, settings={}, recordedSettings={}, selectedLabel='', createdAt, applied=null, dirty=false, uploading=false, stopAck, fallback=false, captureWatchdog;
 const MAX_SECONDS=180; // Bound peak memory on tablets; float originals and offline rendering coexist.
+// Explicit on-page playback and optional browser-controlled output routing.
+const playbackControls = document.createElement('div');
+playbackControls.innerHTML = `<p><strong>Listen on this page — no download needed</strong></p>
+<div class="actions"><button id="playProcessed" disabled>Play processed</button><button id="playOriginal" disabled class="secondary">Play original</button><button id="pausePlayback" class="secondary">Pause playback</button></div>
+<p id="playbackStatus" role="status">Record and stop to prepare your processed preview.</p>
+<label>Playback output<select id="outputDevice"><option value="">System default (may be USB)</option></select></label>
+<div class="actions"><button id="refreshOutputs" class="secondary">Refresh outputs</button><button id="chooseOutput" class="secondary">Choose speaker output</button></div>
+<p id="outputStatus" role="status"></p>`;
+$('processedPlayer').before(playbackControls);
+const players = [$('originalPlayer'), $('processedPlayer')];
+const canRoute = players.every(p => typeof p.setSinkId === 'function');
+let routing = false, outputReady = true;
+function playbackBusy(){ return ['connecting','recording','stopping','processing'].includes(phase); }
+function updatePlayback(){
+ $('playProcessed').disabled = !processedBlob || dirty || playbackBusy() || routing || !outputReady;
+ $('playOriginal').disabled = !originalBlob || playbackBusy() || routing || !outputReady;
+ $('outputDevice').disabled = !canRoute || routing || playbackBusy();
+ $('chooseOutput').disabled = !canRoute || !navigator.mediaDevices?.selectAudioOutput || routing || playbackBusy();
+ $('refreshOutputs').disabled = !canRoute || routing || playbackBusy();
+}
+function pausePlayback(){ players.forEach(p=>p.pause()); }
+$('pausePlayback').onclick=()=>{pausePlayback();$('playbackStatus').textContent='Playback paused.';};
+async function playPreview(kind){
+ if(playbackBusy() || routing || !outputReady || (kind==='processed' && dirty))return;
+ const player = kind==='processed' ? players[1] : players[0];
+ if(!player.getAttribute('src'))return;
+ pausePlayback(); player.muted=false; player.volume=1; player.currentTime=0;
+ try{await player.play();$('playbackStatus').textContent=`Playing ${kind}${kind==='processed' ? ': '+configurationName(applied) : ''}. If the timer moves silently, check Playback output and tablet media volume.`;}
+ catch(e){$('playbackStatus').textContent=`Cannot play ${kind}: ${e.name}: ${e.message}`;}
+}
+$('playProcessed').onclick=()=>void playPreview('processed');
+$('playOriginal').onclick=()=>void playPreview('original');
+players.forEach((p,i)=>{
+ p.addEventListener('play',()=>{
+  if(playbackBusy() || routing || !outputReady || (i===1&&dirty)){p.pause();$('playbackStatus').textContent='Apply changed settings before processed playback; stop capture before listening.';return;}
+  players[1-i].pause();
+ });
+ p.addEventListener('error',()=>{$('playbackStatus').textContent=`Audio playback error ${p.error?.code ?? ''}. Try the other preview and check browser WAV support.`;});
+});
+async function refreshOutputs(){
+ if(!canRoute){$('outputStatus').textContent='This browser cannot select a separate speaker output. Fire OS controls routing; the webpage cannot force tablet speakers while USB is connected.';return;}
+ try{
+  const selected=players[0].sinkId || '';
+  const outputs=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='audiooutput' && d.deviceId && d.deviceId!=='default');
+  $('outputDevice').replaceChildren(new Option('System default (may be USB)',''));
+  outputs.forEach((d,i)=>$('outputDevice').add(new Option(d.label || `Output ${i+1}`,d.deviceId)));
+  if(selected && !outputs.some(d=>d.deviceId===selected)){
+   $('outputDevice').add(new Option('Previously selected output (not currently listed)',selected));
+   pausePlayback(); outputReady=false;
+   $('outputStatus').textContent='Selected output is not listed. Choose an available output before playback.';
+  }else $('outputStatus').textContent=outputs.length?'Choose the explicitly named built-in speaker, if listed. System default does not mean tablet speakers.':'No separate outputs exposed. Try Choose speaker output if enabled. Otherwise Fire OS controls routing.';
+  $('outputDevice').value=selected;
+ }catch(e){$('outputStatus').textContent=`Cannot list outputs: ${e.message}`;}
+ finally{updatePlayback();}
+}
+async function routeOutput(id,label){
+ pausePlayback();routing=true;outputReady=false;updatePlayback();
+ try{
+  for(const p of players)await p.setSinkId(id);
+  outputReady=true;$('outputStatus').textContent=`Browser selected: ${label}. Verify that sound comes from the intended speakers.`;
+ }catch(e){$('outputStatus').textContent=`Output selection failed: ${e.name}: ${e.message}. Select an available output again; playback is paused.`;}
+ finally{routing=false;updatePlayback();}
+}
+$('outputDevice').onchange=()=>void routeOutput($('outputDevice').value,$('outputDevice').selectedOptions[0].textContent);
+$('refreshOutputs').onclick=()=>void refreshOutputs();
+$('chooseOutput').onclick=async()=>{
+ try{
+  const d=await navigator.mediaDevices.selectAudioOutput();
+  if(!Array.from($('outputDevice').options).some(o=>o.value===d.deviceId))$('outputDevice').add(new Option(d.label||'Selected output',d.deviceId));
+  $('outputDevice').value=d.deviceId;await routeOutput(d.deviceId,d.label||'Selected output');
+ }catch(e){$('outputStatus').textContent=`Speaker selection was not completed: ${e.name}: ${e.message}`;}
+};
+navigator.mediaDevices?.addEventListener?.('devicechange',()=>void refreshOutputs());
+void refreshOutputs();
+
 function config(){return {mode:$('mode').value,notch:+$('notch').value,q:+$('q').value,lowpass:+$('lowpass').value,amplify:$('amplify').checked,gain:+$('gain').value};}
 function message(s){$('message').textContent=s;}
 function update(){
@@ -19,6 +94,7 @@ function update(){
  $('downloadProcessed').disabled=!processedBlob||dirty||busy; $('send').disabled=!processedBlob||dirty||busy||uploading||!$('endpoint').value.trim();
  $('status').textContent={idle:'Ready to connect',ready:'Ready to record',connecting:'Connecting microphone…',recording:'Recording',stopping:'Finishing capture…',processing:'Processing audio…',done:'Recording ready'}[phase];
  document.body.classList.toggle('recording',phase==='recording');
+ updatePlayback();
 }
 function errorText(e){return ({NotAllowedError:'Microphone permission was denied. Allow microphone access in browser and Fire OS settings, then try again.',NotFoundError:'Selected microphone is unavailable. Reconnect it and refresh the device list.',NotReadableError:'Microphone could not be opened. Check USB power and close other recording apps.',OverconstrainedError:'Selected device or capture format is unavailable. No other microphone was substituted.',SecurityError:'Microphone access is blocked by browser security.'})[e.name] || e.message || String(e);}
 async function devices(){
@@ -26,7 +102,7 @@ async function devices(){
  $('device').replaceChildren(new Option(list.length?'Choose a microphone':'No individually selectable microphone exposed',''));
  list.forEach((d,i)=>$('device').add(new Option(d.label||`Unnamed input ${i+1}`,d.deviceId)));
  if(list.some(d=>d.deviceId===previous)) $('device').value=previous;
- update(); return list;
+ void refreshOutputs(); update(); return list;
 }
 $('connect').onclick=async()=>{
  phase='connecting';update();let permissionStream;
@@ -127,10 +203,10 @@ function drawSpectrum(){
  for(const [data,color]of [[original,'#286887'],[processed,'#cc701e']])if(data){const bins=spectrum(data[0]);g.strokeStyle=color;g.lineWidth=2;g.beginPath();bins.forEach((d,i)=>{const x=left+i/(bins.length-1)*(right-left),y=top+Math.min(100,Math.max(0,-d))/100*(bottom-top);if(i)g.lineTo(x,y);else g.moveTo(x,y);});g.stroke();}
 }
 async function apply(){
- if(!original)return;phase='processing';dirty=true;update();
+ if(!original)return;pausePlayback();phase='processing';dirty=true;update();
  try{const c=config();$('filterWarning').textContent=validateConfig(c,recordingRate,recordedSettings.sampleRate).join(' ');
  processed=await processAudio(original,recordingRate,c);processedBlob=encodeWav(processed,recordingRate);applied={...c};dirty=false;
- $('processedPlayer').pause();if(processedURL)URL.revokeObjectURL(processedURL);processedURL=URL.createObjectURL(processedBlob);$('processedPlayer').src=processedURL;
+ $('processedPlayer').pause();if(processedURL)URL.revokeObjectURL(processedURL);processedURL=URL.createObjectURL(processedBlob);$('processedPlayer').src=processedURL;$('playbackStatus').textContent='Processed preview ready. Tap Play processed — no download needed.';
  $('processedStats').textContent=describe(processed);$('appliedConfig').textContent=configurationName(c);$('processingStatus').textContent='Processing complete. Playback and export use this processed copy.';
  drawWave($('processedWave'),processed[0],'#cc701e');drawSpectrum();
  }catch(e){$('processingStatus').textContent=`Processing failed: ${errorText(e)}. Original WAV remains available.`;}
@@ -142,7 +218,7 @@ function filename(kind){return `clindock_${createdAt.toISOString().replace(/[:.]
 function download(blob,name){const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);}
 $('downloadOriginal').onclick=()=>download(originalBlob,filename('original'));
 $('downloadProcessed').onclick=()=>{if(!dirty)download(processedBlob,filename('processed'));};
-$('filters').oninput=()=>{const gain=+$('gain').value;$('gainLabel').textContent=`${gain.toFixed(1)}× / ${db(gain).toFixed(1)} dB`;if(original){dirty=true;$('processingStatus').textContent='Settings changed. Apply processing before exporting or sending. Playback still contains the last applied version.';}update();};
+$('filters').oninput=()=>{const gain=+$('gain').value;$('gainLabel').textContent=`${gain.toFixed(1)}× / ${db(gain).toFixed(1)} dB`;if(original){pausePlayback();dirty=true;$('processingStatus').textContent='Settings changed. Apply processing before exporting or sending. Playback still contains the last applied version.';}update();};
 $('device').onchange=()=>{selectedLabel=$('device').selectedOptions[0]?.textContent||'';$('micName').textContent=$('device').value?`Selected input: ${selectedLabel} (verified when recording starts)`:'Select a microphone.';update();};
 $('endpoint').oninput=update;
 $('send').onclick=async()=>{
